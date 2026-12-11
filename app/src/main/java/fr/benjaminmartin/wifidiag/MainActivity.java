@@ -778,9 +778,7 @@ public class MainActivity extends Activity {
 
     /** Le fichier que l'utilisateur envoie à Claude : diagnostic, contexte, journal et toutes les mesures. */
     private String buildAnalysisFile() {
-        return "FICHIER D'ANALYSE BETTERWIFI (à envoyer à Claude)\n"
-                + "Contenu : diagnostic automatique, connexion, statistiques, débit, réseaux voisins, journal, puis toutes les mesures brutes.\n"
-                + "Convention des mesures : latences en ms, « echec » = pas de réponse, vide = non testé. Une mesure toutes les 3 s.\n\n"
+        return Prompt.TEXT
                 + buildReport()
                 + "\n== MESURES BRUTES (CSV, séparateur ;) ==\n"
                 + buildCsv();
@@ -1107,7 +1105,8 @@ public class MainActivity extends Activity {
                 + "2. Toutes les 3 s, l'appli teste la box, Internet, le DNS et le web, uniquement par le Wi-Fi (jamais par la 4G/5G).\n"
                 + "3. Active « Basse latence » pendant quelques minutes pour voir si l'économie d'énergie du téléphone est en cause.\n"
                 + "4. Le fichier d'analyse (diagnostic + toutes les mesures) s'enregistre tout seul chaque minute dans Téléchargements/betterWIFI. "
-                + "« Envoyer l'analyse » le met à jour et ouvre le partage : choisis Claude, ou joins le fichier dans une conversation avec Claude.");
+                + "« Envoyer l'analyse » le met à jour et ouvre le partage. Le fichier contient déjà les consignes pour Claude : "
+                + "joins-le simplement à une nouvelle conversation avec Claude.");
 
         setContentView(sv);
     }
