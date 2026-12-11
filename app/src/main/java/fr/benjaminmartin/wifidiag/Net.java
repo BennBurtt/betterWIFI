@@ -220,7 +220,7 @@ final class Net {
             c.setUseCaches(false);
             c.setInstanceFollowRedirects(false);
             c.setRequestProperty("Connection", "close");
-            c.setRequestProperty("User-Agent", "betterWIFI/1.0");
+            c.setRequestProperty("User-Agent", "betterWIFI/1.2");
             int code = c.getResponseCode();
             double ms = (System.nanoTime() - t0) / 1e6;
             if (code == 204) return ms;

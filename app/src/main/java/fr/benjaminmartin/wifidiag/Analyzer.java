@@ -107,6 +107,81 @@ final class Analyzer {
         return best;
     }
 
+    /** Un épisode continu de mesures en incident. */
+    static final class Incident {
+        long start, end;
+        int n, gwFail, netFail, dnsFail, webFail, notValid, onMobile, absent, screenOff, background;
+        int rssiMin = Integer.MAX_VALUE, rssiMax = Integer.MIN_VALUE;
+        String bssid;
+        int freq = -1;
+        String note;
+
+        String describe(java.text.SimpleDateFormat clock) {
+            StringBuilder sb = new StringBuilder();
+            long dur = (end - start) / 1000 + 3;
+            sb.append(clock.format(new java.util.Date(start))).append(" → ").append(clock.format(new java.util.Date(end)))
+                    .append(" (").append(dur).append(" s, ").append(n).append(" mesures) : ");
+            ArrayList<String> what = new ArrayList<>();
+            if (absent > 0) what.add("Wi-Fi absent " + absent + "/" + n);
+            if (gwFail > 0) what.add("box injoignable " + gwFail + "/" + n);
+            if (netFail > 0) what.add("Internet " + netFail + "/" + n);
+            if (dnsFail > 0) what.add("DNS box " + dnsFail + "/" + n);
+            if (webFail > 0) what.add("web " + webFail + "/" + n);
+            if (notValid > 0) what.add("Android « pas d'internet » " + notValid + "/" + n);
+            if (onMobile > 0) what.add("téléphone sur mobile " + onMobile + "/" + n);
+            sb.append(String.join(", ", what));
+            if (rssiMin != Integer.MAX_VALUE) {
+                sb.append(" ; signal ").append(rssiMin == rssiMax ? rssiMin + " dBm" : rssiMin + " à " + rssiMax + " dBm");
+            }
+            if (freq > 0) sb.append(", ").append(Fmt.band(freq)).append(" canal ").append(Fmt.channel(freq));
+            if (bssid != null) sb.append(", borne ").append(bssid);
+            sb.append(screenOff == n ? ", écran éteint" : screenOff == 0 ? ", écran allumé" : ", écran éteint " + screenOff + "/" + n);
+            sb.append(background == 0 ? ", appli ouverte" : ", appli en arrière-plan");
+            if (note != null) sb.append(" ; erreur web : ").append(note);
+            return sb.toString();
+        }
+    }
+
+    /** Regroupe les mesures en incident en épisodes (un épisode se termine après 2 mesures normales). */
+    static List<Incident> incidents(List<Sample> all) {
+        ArrayList<Incident> out = new ArrayList<>();
+        Incident cur = null;
+        int good = 0;
+        for (Sample s : all) {
+            if (s.bad()) {
+                if (cur == null) {
+                    cur = new Incident();
+                    cur.start = s.time;
+                    out.add(cur);
+                }
+                good = 0;
+                cur.end = s.time;
+                cur.n++;
+                if (!s.connected) cur.absent++;
+                if (s.gw == -1) cur.gwFail++;
+                if (s.net == -1) cur.netFail++;
+                if (s.dnsBox == -1) cur.dnsFail++;
+                if (s.http == -1) {
+                    cur.webFail++;
+                    if (s.httpNote != null) cur.note = s.httpNote;
+                }
+                if (s.connected && !s.validated) cur.notValid++;
+                if (!s.defaultWifi) cur.onMobile++;
+                if (!s.screenOn) cur.screenOff++;
+                if (!s.appVisible) cur.background++;
+                if (s.rssi != Integer.MIN_VALUE) {
+                    cur.rssiMin = Math.min(cur.rssiMin, s.rssi);
+                    cur.rssiMax = Math.max(cur.rssiMax, s.rssi);
+                }
+                if (s.bssid != null) cur.bssid = s.bssid;
+                if (s.freq > 0) cur.freq = s.freq;
+            } else if (cur != null && ++good >= 2) {
+                cur = null;
+            }
+        }
+        return out;
+    }
+
     static double rssiOf(Sample s) {
         return s.rssi == Integer.MIN_VALUE ? Double.NaN : s.rssi;
     }
@@ -169,6 +244,40 @@ final class Analyzer {
                     "Médiane " + Fmt.ms(gw.med) + " ms, mais 5 % des mesures dépassent " + Fmt.ms(gw.p95) + " ms. "
                             + "Typique de l'économie d'énergie Wi-Fi du téléphone, de scans en arrière-plan ou d'interférences. "
                             + "Compare en activant « Basse latence »."));
+        }
+
+        // 2b. Délai de base trop élevé vers la box
+        if (gw.ok >= 20 && gw.med >= 15) {
+            double extra = median(con, s -> s.gw >= 0 && s.net >= 0 ? s.net - s.gw : Double.NaN);
+            String why = !Double.isNaN(extra) && extra < 3
+                    ? String.format(FR, "Internet n'ajoute que %.1f ms par rapport à la box : les réponses de la box et d'Internet attendent ensemble "
+                    + "que le Wi-Fi du téléphone se réveille. C'est la signature d'une économie d'énergie Wi-Fi (côté téléphone ou côté box). ", extra)
+                    : "Le délai vient de la liaison Wi-Fi ou de la box elle-même. ";
+            out.add(new Finding(WATCH, "Délai téléphone ↔ box anormalement élevé (médiane " + Fmt.ms(gw.med) + " ms)",
+                    "Sur un Wi-Fi sain, la box répond en 1 à 5 ms. " + why
+                            + "Active « Basse latence » quelques minutes : si le délai tombe sous 10 ms, c'est le téléphone ; sinon, c'est la box."));
+        }
+
+        // 2c. Incidents surtout écran éteint ?
+        int badN = 0, badOff = 0, off = 0;
+        for (Sample s : all) {
+            if (!s.screenOn) off++;
+            if (s.bad()) {
+                badN++;
+                if (!s.screenOn) badOff++;
+            }
+        }
+        if (badN >= 5) {
+            double fBadOff = (double) badOff / badN, fOff = (double) off / all.size();
+            if (fBadOff >= 0.8 && fOff < 0.7) {
+                out.add(new Finding(PROBLEM, "Les incidents arrivent surtout écran éteint",
+                        pct(fBadOff) + " des mesures en incident ont lieu écran éteint, alors que l'écran n'est éteint que " + pct(fOff)
+                                + " du temps. C'est la mise en veille du Wi-Fi du téléphone qui pose problème : batterie de l'appli en « Non restreinte », "
+                                + "économie d'énergie désactivée, et vérifie l'option Wi-Fi « Garder le Wi-Fi activé en veille » si One UI la propose."));
+            } else if (fBadOff <= 0.2 && fOff > 0.3) {
+                out.add(new Finding(INFO, "Les incidents arrivent écran allumé",
+                        pct(1 - fBadOff) + " des mesures en incident ont lieu écran allumé : la mise en veille du téléphone n'est pas en cause."));
+            }
         }
 
         // 3. Box <-> Internet
@@ -269,9 +378,11 @@ final class Analyzer {
         for (Sample s : con) (s.lowLatency ? with : without).add(s);
         if (with.size() >= 20 && without.size() >= 20) {
             Stat a = stat(without, s -> s.gw, s -> true), b = stat(with, s -> s.gw, s -> true);
-            String cmp = "Sans : pertes " + pct(a.loss()) + ", p95 " + Fmt.ms(a.p95) + " ms. Avec : pertes " + pct(b.loss()) + ", p95 " + Fmt.ms(b.p95) + " ms. ";
+            String cmp = "Sans : médiane " + Fmt.ms(a.med) + " ms, p95 " + Fmt.ms(a.p95) + " ms, pertes " + pct(a.loss())
+                    + ". Avec : médiane " + Fmt.ms(b.med) + " ms, p95 " + Fmt.ms(b.p95) + " ms, pertes " + pct(b.loss()) + ". ";
             boolean better = (a.loss() - b.loss() >= 0.02)
-                    || (!Double.isNaN(a.p95) && !Double.isNaN(b.p95) && a.p95 > 2 * b.p95 && a.p95 - b.p95 > 30);
+                    || (!Double.isNaN(a.p95) && !Double.isNaN(b.p95) && a.p95 > 2 * b.p95 && a.p95 - b.p95 > 30)
+                    || (!Double.isNaN(a.med) && !Double.isNaN(b.med) && a.med > 2 * b.med && a.med - b.med > 10);
             if (better) {
                 out.add(new Finding(PROBLEM, "Le mode basse latence améliore nettement la liaison",
                         cmp + "L'économie d'énergie Wi-Fi du téléphone est en cause. Pistes : mise à jour logicielle, désactiver l'économie "
