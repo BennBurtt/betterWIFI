@@ -2,6 +2,7 @@ package fr.benjaminmartin.wifidiag;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.ClipData;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -104,7 +105,12 @@ public class MainActivity extends Activity {
 
     // Exécution
     private ExecutorService loopExec;
-    private ExecutorService probeExec, miscExec;
+    private ExecutorService probeExec, miscExec, ioExec;
+    // Fichier d'analyse unique, réécrit automatiquement (thread ioExec uniquement)
+    private Uri analysisUri;
+    private volatile String analysisName = null;
+    private volatile long lastSaveAt = 0;
+    private TextView fileTv;
     private volatile boolean running = false;
     private volatile boolean foreground = false;
     private boolean wasStopped = false;
@@ -135,6 +141,7 @@ public class MainActivity extends Activity {
         wm = getApplicationContext().getSystemService(WifiManager.class);
         probeExec = Executors.newCachedThreadPool(); // un test bloqué (DNS lent) ne doit pas retarder les suivants
         miscExec = Executors.newSingleThreadExecutor();
+        ioExec = Executors.newSingleThreadExecutor();
         buildUi();
         registerWifiCallback();
         registerDefaultCallback();
@@ -157,6 +164,7 @@ public class MainActivity extends Activity {
         foreground = false;
         wasStopped = true;
         if (running) event(SUB, "Appli en arrière-plan : mesures en pause");
+        saveAnalysis(null);
     }
 
     @Override
@@ -165,6 +173,7 @@ public class MainActivity extends Activity {
         if (loopExec != null) loopExec.shutdownNow();
         probeExec.shutdownNow();
         miscExec.shutdownNow();
+        ioExec.shutdown();
         try {
             cm.unregisterNetworkCallback(wifiCb);
         } catch (Exception ignored) {
@@ -509,6 +518,7 @@ public class MainActivity extends Activity {
             }
             lastState = st;
         }
+        if (samples.size() >= 10 && System.currentTimeMillis() - lastSaveAt > 60_000) saveAnalysis(null);
         refresh();
     }
 
@@ -526,7 +536,11 @@ public class MainActivity extends Activity {
         lastState = null;
         lastConnected = null;
         startedAt = System.currentTimeMillis();
-        event(SUB, "Mesures effacées");
+        ioExec.execute(() -> {
+            analysisUri = null;
+            analysisName = null;
+        });
+        event(SUB, "Mesures effacées : la prochaine sauvegarde crée un nouveau fichier");
         refresh();
     }
 
@@ -686,35 +700,90 @@ public class MainActivity extends Activity {
         });
     }
 
+    /** Bouton « Exporter » : sauvegarde le fichier d'analyse puis ouvre le partage (pour l'envoyer à Claude). */
     private void exportReport() {
-        String report = buildReport();
-        String stamp = new SimpleDateFormat("yyyyMMdd_HHmm", FR).format(new Date());
-        boolean ok = saveDownload("betterwifi_" + stamp + ".txt", "text/plain", report)
-                & saveDownload("betterwifi_" + stamp + ".csv", "text/csv", buildCsv());
-        toast(ok ? "Rapport et mesures enregistrés dans Téléchargements/betterWIFI" : "Enregistrement impossible, partage uniquement");
-        Intent i = new Intent(Intent.ACTION_SEND);
-        i.setType("text/plain");
-        i.putExtra(Intent.EXTRA_SUBJECT, "Rapport betterWIFI " + stamp);
-        i.putExtra(Intent.EXTRA_TEXT, report);
-        startActivity(Intent.createChooser(i, "Partager le rapport"));
+        if (samples.isEmpty()) {
+            toast("Pas encore de mesures à exporter.");
+            return;
+        }
+        saveAnalysis(uri -> {
+            if (uri == null) {
+                toast("Impossible d'enregistrer le fichier d'analyse.");
+                return;
+            }
+            toast("Fichier enregistré : Téléchargements/betterWIFI/" + analysisName);
+            Intent i = new Intent(Intent.ACTION_SEND);
+            i.setType("text/plain");
+            i.putExtra(Intent.EXTRA_STREAM, uri);
+            i.putExtra(Intent.EXTRA_SUBJECT, "Analyse betterWIFI " + analysisName);
+            i.setClipData(ClipData.newRawUri(analysisName, uri));
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(i, "Envoyer le fichier d'analyse"));
+        });
     }
 
-    private boolean saveDownload(String name, String mime, String content) {
-        try {
-            ContentValues v = new ContentValues();
-            v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
-            v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
-            v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/betterWIFI");
-            Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
-            if (uri == null) return false;
-            try (OutputStream os = getContentResolver().openOutputStream(uri)) {
-                if (os == null) return false;
-                os.write(content.getBytes(StandardCharsets.UTF_8));
-            }
-            return true;
-        } catch (Exception e) {
-            return false;
+    private interface SavedCallback {
+        void done(Uri uri);
+    }
+
+    /**
+     * Écrit LE fichier d'analyse (rapport + mesures brutes) dans Téléchargements/betterWIFI.
+     * Un seul fichier par série de mesures, réécrit à chaque sauvegarde.
+     */
+    private void saveAnalysis(SavedCallback cb) {
+        if (samples.isEmpty()) {
+            if (cb != null) cb.done(null);
+            return;
         }
+        final String content = buildAnalysisFile();
+        final String wantedName = "betterwifi_" + new SimpleDateFormat("yyyy-MM-dd_HH'h'mm", FR).format(new Date(startedAt)) + ".txt";
+        lastSaveAt = System.currentTimeMillis();
+        ioExec.execute(() -> {
+            Uri uri = writeAnalysis(wantedName, content);
+            final long when = System.currentTimeMillis();
+            ui.post(() -> {
+                if (uri != null && fileTv != null) {
+                    fileTv.setText("Fichier d'analyse : Téléchargements/betterWIFI/" + analysisName
+                            + "\nEnregistré automatiquement, dernière sauvegarde à " + clock.format(new Date(when)));
+                }
+                if (cb != null) cb.done(uri);
+            });
+        });
+    }
+
+    /** Thread ioExec uniquement. */
+    private Uri writeAnalysis(String wantedName, String content) {
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                if (analysisUri == null) {
+                    ContentValues v = new ContentValues();
+                    v.put(MediaStore.MediaColumns.DISPLAY_NAME, wantedName);
+                    v.put(MediaStore.MediaColumns.MIME_TYPE, "text/plain");
+                    v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/betterWIFI");
+                    analysisUri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                    analysisName = wantedName;
+                    if (analysisUri == null) return null;
+                }
+                try (OutputStream os = getContentResolver().openOutputStream(analysisUri, "wt")) {
+                    if (os == null) throw new IllegalStateException("flux nul");
+                    os.write(content.getBytes(StandardCharsets.UTF_8));
+                }
+                return analysisUri;
+            } catch (Exception e) {
+                analysisUri = null; // fichier supprimé entre-temps : on en recrée un
+            }
+        }
+        return null;
+    }
+
+    /** Le fichier que l'utilisateur envoie à Claude : diagnostic, contexte, journal et toutes les mesures. */
+    private String buildAnalysisFile() {
+        return "FICHIER D'ANALYSE BETTERWIFI (à envoyer à Claude)\n"
+                + "Contenu : diagnostic automatique, connexion, statistiques, débit, réseaux voisins, journal, puis toutes les mesures brutes.\n"
+                + "Convention des mesures : latences en ms, « echec » = pas de réponse, vide = non testé. Une mesure toutes les 3 s.\n\n"
+                + buildReport()
+                + "\n== MESURES BRUTES (CSV, séparateur ;) ==\n"
+                + buildCsv();
     }
 
     // ------------------------------------------------------------------ textes
@@ -915,7 +984,9 @@ public class MainActivity extends Activity {
         sb.append("Téléphone : ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
                 .append(", Android ").append(Build.VERSION.RELEASE).append(", logiciel ").append(Build.DISPLAY)
                 .append(", correctif ").append(Build.VERSION.SECURITY_PATCH).append('\n');
-        sb.append("Mesures : ").append(samples.size()).append(" (une toutes les 3 s)\n\n");
+        sb.append("Appli : betterWIFI 1.1, début des mesures ").append(new SimpleDateFormat("dd/MM/yyyy HH:mm:ss", FR).format(new Date(startedAt))).append('\n');
+        sb.append("Mesures : ").append(samples.size()).append(" (une toutes les 3 s)");
+        sb.append(", mode basse latence ").append(lowLatency ? "activé" : "désactivé").append(" à l'export\n\n");
 
         sb.append("== DIAGNOSTIC ==\n");
         for (Analyzer.Finding f : Analyzer.analyze(samples, counters)) {
@@ -987,6 +1058,8 @@ public class MainActivity extends Activity {
         statusTv = text(root, "", 13, GOOD, false);
         ((LinearLayout.LayoutParams) statusTv.getLayoutParams()).topMargin = dp(8);
         verdictTv = text(root, "", 16, TXT, true);
+        fileTv = text(root, "Fichier d'analyse : créé automatiquement après 30 secondes de mesures.", 12, SUB, false);
+        ((LinearLayout.LayoutParams) fileTv.getLayoutParams()).topMargin = dp(4);
         ((LinearLayout.LayoutParams) verdictTv.getLayoutParams()).topMargin = dp(4);
 
         LinearLayout row1 = row(root);
@@ -996,7 +1069,7 @@ public class MainActivity extends Activity {
         LinearLayout row2 = row(root);
         button(row2, "Scanner\nles voisins", v -> scanNeighbors());
         btnSpeed = button(row2, "Test\nde débit", v -> speedTest());
-        button(row2, "Exporter\nle rapport", v -> exportReport());
+        button(row2, "Envoyer\nl'analyse", v -> exportReport());
 
         LinearLayout cDiag = card(root, "DIAGNOSTIC");
         diagTv = body(cDiag, false);
@@ -1033,7 +1106,8 @@ public class MainActivity extends Activity {
                 + "idéalement pendant un « bug ».\n"
                 + "2. Toutes les 3 s, l'appli teste la box, Internet, le DNS et le web, uniquement par le Wi-Fi (jamais par la 4G/5G).\n"
                 + "3. Active « Basse latence » pendant quelques minutes pour voir si l'économie d'énergie du téléphone est en cause.\n"
-                + "4. « Exporter » enregistre le rapport et les mesures dans Téléchargements/betterWIFI et permet de les partager.");
+                + "4. Le fichier d'analyse (diagnostic + toutes les mesures) s'enregistre tout seul chaque minute dans Téléchargements/betterWIFI. "
+                + "« Envoyer l'analyse » le met à jour et ouvre le partage : choisis Claude, ou joins le fichier dans une conversation avec Claude.");
 
         setContentView(sv);
     }

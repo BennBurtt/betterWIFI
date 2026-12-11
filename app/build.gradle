@@ -7,8 +7,21 @@ android {
         applicationId 'fr.benjaminmartin.wifidiag'
         minSdk 31
         targetSdk 35
-        versionCode 1
-        versionName '1.0'
+        versionCode 2
+        versionName '1.1'
+    }
+    // Clé fixe propre à cette appli installée hors Play Store : permet d'installer
+    // chaque nouvelle version par-dessus l'ancienne sans la désinstaller.
+    signingConfigs {
+        sideload {
+            storeFile file('betterwifi-sideload.keystore')
+            storePassword 'betterwifi'
+            keyAlias 'betterwifi'
+            keyPassword 'betterwifi'
+        }
+    }
+    buildTypes {
+        debug { signingConfig signingConfigs.sideload }
     }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
